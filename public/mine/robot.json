@@ -1,0 +1,17 @@
+{
+ "kind": "biobuzz-studio-robot",
+ "robot": {
+  "id": "midnight",
+  "name": "Midnight robot",
+  "length": 17,
+  "width": 16.5,
+  "height": 16,
+  "weightLb": 30.5,
+  "sources": {
+   "size": "user",
+   "height": "user",
+   "weight": "user",
+   "motor": "user"
+  }
+ }
+}

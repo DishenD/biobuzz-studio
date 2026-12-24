@@ -1,0 +1,36 @@
+import { normS, rad, deg } from './math';
+import type { Frame, SimResult } from './engine';
+export type RealRow = { t: number; x?: number; y?: number; h?: number; v?: number; [k: string]: number | undefined };
+export const FIELDS = { t: 'Time', x: 'X position', y: 'Y position', h: 'Heading', v: 'Velocity', encoder: 'Motor encoder', odometry: 'Odometry', imu: 'IMU heading' } as const;
+export type FieldKey = keyof typeof FIELDS;
+export type Table = { columns: string[]; rows: number[][]; skipped: number };
+export function parseTelemetry(text: string): Table {
+  const s = text.trim();
+  if (s.startsWith('[') || s.startsWith('{')) { const j = JSON.parse(s), a: any[] = Array.isArray(j) ? j : (Object.values(j).find(Array.isArray) as any[]) ?? []; if (!a.length || typeof a[0] !== 'object') throw new Error('The JSON needs a list of objects, one per moment in time.'); const flat = (o: any, p = ''): Record<string, any> => Object.entries(o).reduce((r, [k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...r, ...flat(v, p + k + '.') } : { ...r, [p + k]: v }), {}); const f = a.map((o) => flat(o)), columns = [...new Set(f.flatMap((o) => Object.keys(o)))]; return { columns, rows: f.map((o) => columns.map((c) => Number(o[c] ?? NaN))), skipped: 0 }; }
+  const lines = s.split(/\r?\n/).filter((l) => l.trim()), sep = [',', '\t', ';'].sort((a, b) => lines[0].split(b).length - lines[0].split(a).length)[0], columns = lines[0].split(sep).map((c) => c.trim().replace(/^"|"$/g, '')); let skipped = 0; const rows: number[][] = [];
+  for (const l of lines.slice(1)) { const r = l.split(sep).map((c) => (c.trim() === '' ? NaN : Number(c.trim().replace(/^"|"$/g, '')))); if (r.length !== columns.length || r.every(Number.isNaN)) skipped++; else rows.push(r); }
+  if (!rows.length) throw new Error('No number rows were found under the header line.'); return { columns, rows, skipped };
+}
+export function guessMapping(cols: string[]): Partial<Record<FieldKey, string>> {
+  const f = (...re: RegExp[]) => { for (const r of re) { const c = cols.find((k) => r.test(k)); if (c) return c; } return undefined; };
+  return { t: f(/^t$|time|stamp|sec/i), x: f(/^x([_ (]|$)/i, /pos.*x|x.*pos|pose.*x|\bx\b/i), y: f(/^y([_ (]|$)/i, /pos.*y|y.*pos|pose.*y|\by\b/i), h: f(/^h$|^heading|heading|theta|yaw/i), v: f(/^v$|veloc|speed/i), encoder: f(/enc|tick/i), odometry: f(/odo/i), imu: f(/imu|gyro/i) };
+}
+export function toRows(tb: Table, map: Partial<Record<FieldKey, string>>, opt: { timeUnit: 's' | 'ms' | 'ns'; headingUnit: 'deg' | 'rad'; lengthUnit: 'in' | 'cm' | 'mm' | 'm' }): RealRow[] {
+  const col = (k: FieldKey) => (map[k] ? tb.columns.indexOf(map[k]!) : -1), ti = col('t'); if (ti < 0) throw new Error('Choose which column is the time.');
+  const L = { in: 1, cm: 1 / 2.54, mm: 1 / 25.4, m: 1 / 0.0254 }[opt.lengthUnit], T = { s: 1, ms: 1e-3, ns: 1e-9 }[opt.timeUnit], t0 = tb.rows[0][ti];
+  const g = (r: number[], k: FieldKey, s = 1) => { const i = col(k); return i < 0 || Number.isNaN(r[i]) ? undefined : r[i] * s; }, H = opt.headingUnit === 'rad' ? 180 / Math.PI : 1;
+  return tb.rows.map((r) => ({ t: (r[ti] - t0) * T, x: g(r, 'x', L), y: g(r, 'y', L), h: g(r, 'h', H) ?? g(r, 'imu', H), v: g(r, 'v', L), encoder: g(r, 'encoder'), odometry: g(r, 'odometry') })).filter((r) => Number.isFinite(r.t)).sort((a, b) => a.t - b.t);
+}
+export function frameAt(f: Frame[], t: number): Frame { let lo = 0, hi = f.length - 1; if (t <= f[0].t) return f[0]; if (t >= f[hi].t) return f[hi]; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (f[m].t <= t) lo = m; else hi = m; } return t - f[lo].t < f[hi].t - t ? f[lo] : f[hi]; }
+export type ErrorRow = { t: number; pos?: number; heading?: number; vel?: number; acc?: number; deviation?: number };
+export type Comparison = { rows: ErrorRow[]; rms: Record<'pos' | 'heading' | 'vel' | 'acc' | 'deviation', number | null>; max: Record<'pos' | 'heading' | 'vel' | 'acc' | 'deviation', number | null>; realTime: number; simTime: number; realDistance: number | null; simDistance: number; suggestions: string[] };
+export function compare(real: RealRow[], sim: SimResult, useEstimate: boolean): Comparison {
+  const rv = real.map((r, i) => { if (r.v !== undefined) return r.v; const a = real[Math.max(0, i - 2)], b = real[Math.min(real.length - 1, i + 2)]; return a.x === undefined || b.x === undefined || a.y === undefined || b.y === undefined || b.t <= a.t ? undefined : Math.hypot(b.x - a.x, b.y - a.y) / (b.t - a.t); });
+  const rows = real.map((r, i): ErrorRow => { const f = frameAt(sim.frames, r.t), fx = useEstimate ? f.ex : f.x, fy = useEstimate ? f.ey : f.y, fh = useEstimate ? f.eh : f.h, a = Math.max(0, i - 2), b = Math.min(real.length - 1, i + 2), ra = rv[a] !== undefined && rv[b] !== undefined && real[b].t > real[a].t ? (rv[b]! - rv[a]!) / (real[b].t - real[a].t) : undefined; let dv: number | undefined; if (r.x !== undefined && r.y !== undefined) { dv = Infinity; for (const q of sim.frames) dv = Math.min(dv, Math.hypot((useEstimate ? q.ex : q.x) - r.x, (useEstimate ? q.ey : q.y) - r.y)); }
+    return { t: r.t, pos: r.x !== undefined && r.y !== undefined ? Math.hypot(r.x - fx, r.y - fy) : undefined, heading: r.h !== undefined ? deg(normS(rad(r.h) - fh)) : undefined, vel: rv[i] !== undefined ? rv[i]! - f.v : undefined, acc: ra !== undefined ? ra - (frameAt(sim.frames, real[b].t).v - frameAt(sim.frames, real[a].t).v) / (real[b].t - real[a].t) : undefined, deviation: dv }; });
+  const st = (k: keyof ErrorRow, f: (v: number[]) => number) => { const v = rows.map((r) => r[k]).filter((x): x is number => x !== undefined && Number.isFinite(x)); return v.length ? f(v) : null; }, R = (v: number[]) => Math.sqrt(v.reduce((a, b) => a + b * b, 0) / v.length), M = (v: number[]) => Math.max(...v.map(Math.abs)), ks = ['pos', 'heading', 'vel', 'acc', 'deviation'] as const;
+  const moving = (v: (number | undefined)[], t: number[]) => { for (let i = v.length - 1; i >= 0; i--) if ((v[i] ?? 0) > 1.5) return t[i]; return t.at(-1) ?? 0; }, realTime = moving(rv, real.map((r) => r.t)), simTime = moving(sim.frames.map((f) => f.v), sim.frames.map((f) => f.t));
+  let rd: number | null = null; if (real[0]?.x !== undefined) rd = real.slice(1).reduce((s, r, i) => s + Math.hypot((r.x ?? 0) - (real[i].x ?? 0), (r.y ?? 0) - (real[i].y ?? 0)), 0);
+  const suggestions: string[] = [], pk = Math.max(0, ...rv.filter((v): v is number => v !== undefined)); if (pk && Math.abs(pk - sim.maxV) > 4) suggestions.push(`Peak speed was ${pk.toFixed(1)} in/s on the robot and ${sim.maxV.toFixed(1)} here. Adjust the measured top speed.`); if (Math.abs(realTime - simTime) > 0.3) suggestions.push(`The robot took ${Math.abs(realTime - simTime).toFixed(2)} s ${realTime > simTime ? 'longer' : 'less'}. Adjust efficiency, weight or wheel grip.`); const ae = st('acc', (v) => v.reduce((a, b) => a + b, 0) / v.length); if (ae !== null && Math.abs(ae) > 15) suggestions.push('Acceleration is off on average. Check weight and motor choice first.'); if (!suggestions.length) suggestions.push('Speed and timing are close. Compare the position graph for steering differences.');
+  return { rows, rms: Object.fromEntries(ks.map((k) => [k, st(k, R)])) as any, max: Object.fromEntries(ks.map((k) => [k, st(k, M)])) as any, realTime, simTime, realDistance: rd, simDistance: sim.distance, suggestions };
+}
